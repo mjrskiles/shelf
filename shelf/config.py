@@ -9,6 +9,7 @@ from shelf import ShelfError
 
 MANIFEST_NAME = "shelf.json"
 TOC_DIR = "toc"
+INBOX_DIR = "inbox"
 STATE_DIR = ".shelf"
 DB_NAME = "catalog.db"
 

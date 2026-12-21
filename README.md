@@ -87,6 +87,9 @@ shelf debt                                     # open metadata fields, by what c
 shelf undoable <id> revision "date only"       # this field cannot be filled — stop asking
 shelf ingest                                   # dry run: uncatalogued PDFs, moved files, duplicates
 shelf ingest --apply                           # catalog them with guessed metadata (revision unknown)
+shelf inbox                                    # what waits in inbox/: restorable, duplicate, new
+shelf inbox --apply                            # move restorable files back to their catalogued paths
+shelf filing set paper papers                  # `shelf add` files inbox papers under papers/
 shelf sync remote sbl-shelf:corpus             # record where the blobs live (an rclone path)
 shelf sync push                                # upload PDFs the store lacks, then the index
 shelf sync pull --index-only                   # on another machine: search without the PDFs
@@ -109,6 +112,53 @@ A new file whose guessed id matches a `wanted` entry fulfils it.
 
 `shelf` finds its root by walking up from the working directory to the
 nearest `shelf.json`; `--root` or `SHELF_ROOT` override that.
+
+### inbox: where new PDFs wait
+
+A folder directly under the root, `inbox/` by default, holds PDFs that are
+not catalogued yet. `shelf verify` does not report them as orphans: it counts
+them on a line of their own, and they do not change its exit status. A
+whole-root `shelf ingest` skips the folder; a path given to `ingest`
+explicitly is scanned as given.
+
+`shelf inbox` hashes each PDF in the folder and sorts it into a class:
+
+| class | content | `shelf inbox --apply` |
+|-------|---------|-----------------------|
+| restore | that of a catalogued document whose own file is missing | moves the file to the catalogued path |
+| duplicate | that of a catalogued document whose file is present, or of an earlier file in the inbox | leaves the file, reports it |
+| new | not in the catalogue | leaves the file, prints a `shelf add` line with a guessed id and type |
+
+Restoring changes no metadata. The record already names the path and the
+hash, so only the file moves. Until it does, `shelf verify` lists the
+document as MISSING and names the inbox file that restores it. A document
+whose catalogued path is itself inside the inbox is listed as catalogued and
+left alone.
+
+A new document needs metadata, so it goes through `shelf add`. Given a file
+in the inbox, `add` moves it to the folder recorded for its type and
+catalogues it there; a type without an entry is filed at the root. The map
+from type to folder is kept in the manifest under `filing`:
+
+```bash
+shelf filing set paper papers
+shelf filing set user-manual manuals
+shelf filing                                   # show the map
+shelf add inbox/DAFx2020_paper_61.pdf --id nielsen-2020-linear-exp-fm --type paper \
+      --author "Kasper Nielsen" --year 2020    # lands in papers/
+shelf filing rm paper                          # papers file at the root again
+```
+
+The map applies only to files taken from the inbox. A file elsewhere under
+the root is catalogued where it is, and a file outside the root is copied to
+the root.
+
+Neither command deletes a file or replaces one. When the destination name is
+taken, the move is refused with an error that names both paths; `--filename`
+adds the document under another name.
+
+`shelf inbox --dir <name>` records a different folder name, kept in the
+manifest under `inbox`.
 
 ### search vs grep vs read
 
