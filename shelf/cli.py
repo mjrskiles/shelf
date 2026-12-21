@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shlex
 import shutil
 import sys
 from dataclasses import asdict
@@ -13,6 +15,7 @@ from pathlib import Path
 
 from shelf import ShelfError, __version__
 from shelf import debt as debt_mod
+from shelf import inbox as inbox_mod
 from shelf import inspect as inspection
 from shelf import sync as sync_mod
 from shelf import toc as toc_mod
@@ -24,6 +27,7 @@ from shelf.config import (
     manifest_path,
 )
 from shelf.index import Index
+from shelf.ingest import Candidate
 from shelf.ingest import apply as ingest_apply
 from shelf.ingest import scan as ingest_scan
 from shelf.manifest import DOC_TYPES, Document, Manifest, Wanted, format_surnames
@@ -78,25 +82,40 @@ def cmd_add(args: argparse.Namespace) -> int:
     sha = sha256_file(src)
     dup = manifest.by_sha(sha)
     if dup is not None:
-        raise ShelfError(f"identical file already catalogued as {dup.id!r} ({dup.file})")
+        hint = ""
+        if inbox_mod.contains(root, manifest, src) and not (root / dup.file).is_file():
+            hint = "; that file is missing and `shelf inbox --apply` restores it from here"
+        raise ShelfError(f"identical file already catalogued as {dup.id!r} ({dup.file}){hint}")
 
     info = pdf_info(src)
     pages = extract_pages(src)
 
-    # Bring the file under the root unless it already lives there.
-    try:
-        rel = src.relative_to(root)
-        dest = src
-    except ValueError:
-        dest = root / (args.filename or src.name)
-        if dest.exists() and sha256_file(dest) != sha:
-            raise ShelfError(f"{dest} exists with different content; pass --filename")
-        if not dest.exists():
-            if args.move:
-                shutil.move(str(src), dest)
-            else:
-                shutil.copy2(src, dest)
+    # Bring the file under the root unless it already lives there. A file in
+    # the inbox is filed: moved to its type's folder and catalogued there.
+    filed_from = ""
+    if inbox_mod.contains(root, manifest, src):
+        if manifest.has(args.id):
+            raise ShelfError(f"document id {args.id!r} already exists")
+        dest = Path(os.path.normpath(inbox_mod.filing_dir(root, manifest, args.type) / (args.filename or src.name)))
+        if not dest.is_relative_to(root) or inbox_mod.contains(root, manifest, dest):
+            raise ShelfError(f"{dest} is not a place to file a document; check --filename")
+        waiting_at = src.relative_to(inbox_mod.inbox_dir(root, manifest).resolve())
+        filed_from = (Path(manifest.inbox) / waiting_at).as_posix()
+        inbox_mod.move_file(src, dest)
         rel = dest.relative_to(root)
+    else:
+        try:
+            rel = src.relative_to(root)
+        except ValueError:
+            dest = root / (args.filename or src.name)
+            if dest.exists() and sha256_file(dest) != sha:
+                raise ShelfError(f"{dest} exists with different content; pass --filename")
+            if not dest.exists():
+                if args.move:
+                    shutil.move(str(src), dest)
+                else:
+                    shutil.copy2(src, dest)
+            rel = dest.relative_to(root)
 
     doc = Document(
         id=args.id,
@@ -127,6 +146,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     finally:
         idx.close()
 
+    if filed_from:
+        print(f"filed {filed_from} -> {doc.file}")
     print(f"added {doc.id}: {doc.file} ({doc.pages} pages, text layer {doc.text_layer})")
     if doc.is_paper and not (doc.authors and doc.year):
         print("  byline incomplete — check the cover and `shelf edit --author/--year` it", file=sys.stderr)
@@ -541,9 +562,17 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         if not p.is_relative_to(root):
             raise ShelfError(f"{p} is outside the shelf root {root}; `shelf add` copies external files in")
 
-    plan = ingest_scan(root, manifest, paths)
+    # A whole-root scan leaves the inbox to `shelf inbox`: cataloguing a file
+    # where it waits, or repointing a document into the inbox, would defeat it.
+    # A path given explicitly is scanned as given.
+    skip = None if paths else inbox_mod.inbox_dir(root, manifest)
+    plan = ingest_scan(root, manifest, paths, skip=skip)
+    waiting = inbox_mod.scan(root, manifest).pending if skip is not None else 0
+    note = f"{waiting} PDF(s) waiting in {manifest.inbox}/ (see `shelf inbox`)" if waiting else ""
     if plan.is_empty():
         print("nothing to ingest — every PDF under the root is catalogued")
+        if note:
+            print(note)
         return 0
 
     if plan.relocated:
@@ -558,6 +587,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         print(f"new ({len(plan.new)}) — guessed metadata, revision unknown:")
         rows = [[c.id, c.type, ", ".join(c.parts), str(c.pages), c.file] for c in plan.new]
         print(_table(rows, ["id", "type", "parts", "pages", "file"]))
+
+    if note:
+        print(note)
 
     if not args.apply:
         print("\ndry run — re-run with --apply to catalog and index these")
@@ -574,27 +606,134 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_command(root: Path, c: Candidate) -> str:
+    """A `shelf add` line for a new inbox file, with the path as typed from
+    the working directory. A type the guesser could not place is left open."""
+    path = root / c.file
+    try:
+        shown = path.relative_to(Path.cwd().resolve())
+    except ValueError:
+        shown = path
+    doc_type = "<type>" if c.type == "other" else c.type
+    return f"shelf add {shlex.quote(str(shown))} --id {c.id} --type {doc_type}"
+
+
+def cmd_inbox(args: argparse.Namespace) -> int:
+    """List what waits in the inbox; with --apply, put back the files that
+    belong to catalogued documents. New files and duplicates are only reported."""
+    root, manifest = _load(args)
+    if args.dir is not None:
+        manifest.set_inbox(args.dir)
+        manifest.save(manifest_path(root))
+        print(f"inbox: {manifest.inbox}/")
+        return 0
+
+    name = manifest.inbox
+    if not inbox_mod.inbox_dir(root, manifest).is_dir():
+        print(f"no inbox: {name}/ does not exist under {root}")
+        return 0
+    waiting = inbox_mod.scan(root, manifest)
+    if waiting.is_empty():
+        print(f"{name}/ is empty")
+        return 0
+
+    if waiting.restore:
+        print(f"restore ({len(waiting.restore)}): content of a catalogued document whose own file is missing")
+        for rel, doc in waiting.restore:
+            print(f"  {rel}  ->  {doc.file}  ({doc.id})")
+    if waiting.duplicates:
+        print(f"duplicates ({len(waiting.duplicates)}): same content as another file, left in place")
+        for dup in waiting.duplicates:
+            if dup.doc is None:
+                print(f"  {dup.file}  ==  {dup.twin}  (not catalogued)")
+            elif dup.present:
+                print(f"  {dup.file}  ==  {dup.doc.id}  (present at {dup.doc.file})")
+            else:
+                print(f"  {dup.file}  ==  {dup.doc.id}  (missing at {dup.doc.file}; another inbox file restores it)")
+    if waiting.catalogued:
+        print(f"catalogued ({len(waiting.catalogued)}): the catalogue points into {name}/; "
+              f"move the file out by hand and `shelf ingest --apply` repairs the path")
+        for doc in waiting.catalogued:
+            print(f"  {doc.file}  is  {doc.id}")
+    if waiting.new:
+        print(f"new ({len(waiting.new)}): not catalogued; add each with its metadata")
+        for c in inbox_mod.suggest(root, manifest, waiting.new):
+            print(f"  {_add_command(root, c)}")
+
+    if not args.apply:
+        if waiting.restore:
+            print(f"\ndry run: re-run with --apply to restore {len(waiting.restore)} file(s)")
+        return 0
+
+    done, failed = inbox_mod.restore(root, waiting)
+    for line in failed:
+        print(f"shelf: {line}", file=sys.stderr)
+    print(f"\nrestored {len(done)} file(s); {waiting.pending - len(done)} left in {name}/")
+    indexed: set[str] = set()
+    if db_path(root).exists():
+        idx = Index(db_path(root))
+        try:
+            indexed = set(idx.indexed_ids())
+        finally:
+            idx.close()
+    unindexed = [doc.id for _, doc in done if doc.id not in indexed]
+    if unindexed:
+        print(f"not indexed: {', '.join(unindexed)}; run `shelf index`")
+    return 1 if failed else 0
+
+
+def cmd_filing(args: argparse.Namespace) -> int:
+    root, manifest = _load(args)
+    if args.action == "set":
+        manifest.set_filing(args.type, args.folder)
+        manifest.save(manifest_path(root))
+        print(f"filing: {args.type} -> {manifest.filing[args.type]}/")
+    elif args.action == "rm":
+        manifest.remove_filing(args.type)
+        manifest.save(manifest_path(root))
+        print(f"filing: {args.type} files at the root")
+    else:
+        if not manifest.filing:
+            print(f"no filing map: `shelf add` files documents from {manifest.inbox}/ at the root "
+                  f"(`shelf filing set <type> <folder>`)")
+        for doc_type in DOC_TYPES:
+            if doc_type in manifest.filing:
+                print(f"{doc_type:<20} {manifest.filing[doc_type]}/")
+    return 0
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Integrity only: is the corpus intact? Metadata completeness is `debt`.
 
     Keeping them apart keeps the exit code meaningful. A missing file is
     something to fix now; an unknown revision is something to work through, and
     mixing them means `verify` never comes back clean and stops being read.
+
+    PDFs in the inbox are waiting to be catalogued. They are counted on their
+    own line and are not problems.
     """
     root, manifest = _load(args)
+    waiting = inbox_mod.scan(root, manifest)
+    restorable = {doc.id: rel for rel, doc in waiting.restore}
     problems = 0
     catalogued = set()
     for d in manifest.documents:
         path = root / d.file
         catalogued.add(path.resolve())
         if not path.is_file():
-            print(f"MISSING  {d.id}: {d.file}")
+            hint = ""
+            if d.id in restorable:
+                hint = f" (waiting in the inbox as {restorable[d.id]}; `shelf inbox --apply` restores it)"
+            print(f"MISSING  {d.id}: {d.file}{hint}")
             problems += 1
             continue
         if d.sha256 and sha256_file(path) != d.sha256:
             print(f"CHANGED  {d.id}: {d.file} does not match recorded sha256")
             problems += 1
     for pdf in sorted(root.rglob("*.pdf")):
+        # A PDF in the inbox is waiting to be catalogued, not stray.
+        if inbox_mod.contains(root, manifest, pdf):
+            continue
         if pdf.resolve() not in catalogued and ".shelf" not in pdf.parts:
             print(f"ORPHAN   {pdf.relative_to(root)} is not in the manifest")
             problems += 1
@@ -603,6 +742,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         problems += 1
     open_fields = debt_mod.total_open(manifest)
     print(f"{len(manifest.documents)} documents, {problems} problem(s)")
+    if waiting.pending:
+        print(f"{waiting.pending} PDF(s) waiting in {manifest.inbox}/ (see `shelf inbox`)")
     if open_fields:
         print(f"{open_fields} open metadata field(s) — see `shelf debt`")
     return 1 if problems else 0
@@ -720,7 +861,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("dir", nargs="?", default=".")
     s.set_defaults(func=cmd_init)
 
-    s = sub.add_parser("add", help="catalog a PDF (copies it under the root unless it is already there)")
+    s = sub.add_parser("add", help="catalog a PDF (copies it under the root unless it is already there; "
+                                   "a file in the inbox is moved to its type's folder)")
     s.add_argument("pdf")
     s.add_argument("--id", required=True, help="short handle used in citations, e.g. rm0433")
     s.add_argument("--type", required=True, choices=DOC_TYPES)
@@ -816,11 +958,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_edit)
 
     s = sub.add_parser("ingest", help="find uncatalogued PDFs under the root, detect moves/duplicates, guess metadata")
-    s.add_argument("paths", nargs="*", help="directories or files under the root to scan (default: whole root)")
+    s.add_argument("paths", nargs="*", help="directories or files under the root to scan "
+                                            "(default: whole root, except the inbox)")
     s.add_argument("--apply", action="store_true", help="catalog and index the new documents (default: dry run)")
     s.set_defaults(func=cmd_ingest)
 
-    s = sub.add_parser("verify", help="check files exist, hashes match, and no PDFs are uncatalogued")
+    s = sub.add_parser("inbox", help="list the PDFs waiting in the inbox; --apply puts back the ones that "
+                                     "belong to catalogued documents")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--apply", action="store_true",
+                   help="move each file whose document is missing its own file to the catalogued path")
+    g.add_argument("--dir", metavar="NAME", help="record the inbox folder's name (directly under the root) and exit")
+    s.set_defaults(func=cmd_inbox)
+
+    s = sub.add_parser("filing", help="where `shelf add` files documents taken from the inbox, by type")
+    s.add_argument("action", nargs="?", choices=("list", "set", "rm"), default="list")
+    s.add_argument("type", nargs="?", choices=DOC_TYPES)
+    s.add_argument("folder", nargs="?", help="for `set`: folder under the root")
+    s.set_defaults(func=cmd_filing)
+
+    s = sub.add_parser("verify", help="check files exist, hashes match, and no PDFs are uncatalogued "
+                                      "outside the inbox")
     s.set_defaults(func=cmd_verify)
 
     s = sub.add_parser("sync", help="replicate blobs and index to a remote store via rclone")
@@ -853,6 +1011,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "wanted" and args.action in ("add", "rm") and not args.id:
         parser.error(f"wanted {args.action} requires an id")
+    if args.command == "filing" and args.action == "set" and not (args.type and args.folder):
+        parser.error("filing set requires a type and a folder")
+    if args.command == "filing" and args.action == "rm" and not args.type:
+        parser.error("filing rm requires a type")
     try:
         return int(args.func(args))
     except ShelfError as e:

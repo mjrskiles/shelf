@@ -44,7 +44,12 @@ class Plan:
 # -- scanning ---------------------------------------------------------------
 
 
-def find_pdfs(root: Path, paths: list[Path] | None = None) -> list[Path]:
+def find_pdfs(root: Path, paths: list[Path] | None = None, skip: Path | None = None) -> list[Path]:
+    """Every PDF under ``paths`` (default: the root), sorted.
+
+    ``skip`` names a folder left out of a directory walk; a file given by its
+    own path is taken regardless.
+    """
     starts = paths or [root]
     found: list[Path] = []
     for start in starts:
@@ -53,12 +58,15 @@ def find_pdfs(root: Path, paths: list[Path] | None = None) -> list[Path]:
                 found.append(start)
             continue
         for p in start.rglob("*"):
+            if skip is not None and p.is_relative_to(skip):
+                continue
             if p.is_file() and p.suffix.lower() in PDF_SUFFIXES and ".shelf" not in p.parts:
                 found.append(p)
     return sorted(set(found))
 
 
-def scan(root: Path, manifest: Manifest, paths: list[Path] | None = None) -> Plan:
+def scan(root: Path, manifest: Manifest, paths: list[Path] | None = None,
+         skip: Path | None = None) -> Plan:
     plan = Plan()
     by_sha = {d.sha256: d for d in manifest.documents if d.sha256}
     known_files = {d.file for d in manifest.documents}
@@ -67,7 +75,7 @@ def scan(root: Path, manifest: Manifest, paths: list[Path] | None = None) -> Pla
     taken_ids = {d.id for d in manifest.documents}
     seen_new: dict[str, str] = {}  # sha -> id assigned in this plan
 
-    for pdf in find_pdfs(root, paths):
+    for pdf in find_pdfs(root, paths, skip):
         rel = pdf.relative_to(root).as_posix()
         if rel in known_files:
             continue

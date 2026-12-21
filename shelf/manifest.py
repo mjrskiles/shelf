@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from shelf import ShelfError
-from shelf.config import toc_dir, toc_path
+from shelf.config import INBOX_DIR, STATE_DIR, TOC_DIR, toc_dir, toc_path
 
 SCHEMA_VERSION = 2
 
@@ -239,6 +239,12 @@ class Manifest:
     # "sbl-shelf:corpus" or a plain directory. The catalogue knows its store;
     # each machine's rclone.conf knows how to reach it.
     remote: str = ""
+    # The folder directly under the root where PDFs wait to be catalogued.
+    # Written to shelf.json only when it is not the default.
+    inbox: str = INBOX_DIR
+    # Where `shelf add` files a document it takes out of the inbox: document
+    # type to folder under the root. A type without an entry files at the root.
+    filing: dict[str, str] = field(default_factory=dict)
 
     # -- persistence ---------------------------------------------------
 
@@ -273,8 +279,13 @@ class Manifest:
                 wanted.append(Wanted(**w))
             except TypeError as e:
                 raise ShelfError(f"{where}: wanted {w.get('id', '?')}: {e}") from None
-        m = cls(version=version, documents=docs, wanted=wanted, remote=raw.get("remote", ""))
+        m = cls(version=version, documents=docs, wanted=wanted, remote=raw.get("remote", ""),
+                inbox=raw.get("inbox", INBOX_DIR), filing=dict(raw.get("filing", {})))
         m._check_unique()
+        try:
+            m._check_layout()
+        except ShelfError as e:
+            raise ShelfError(f"{where}: {e}") from None
         return m
 
     # Fields that only some documents have. Writing `"venue": ""` onto ninety
@@ -295,6 +306,10 @@ class Manifest:
         out: dict[str, Any] = {"version": self.version}
         if self.remote:
             out["remote"] = self.remote
+        if self.inbox != INBOX_DIR:
+            out["inbox"] = self.inbox
+        if self.filing:
+            out["filing"] = dict(self.filing)
         out["documents"] = docs
         out["wanted"] = [asdict(w) for w in self.wanted]
         return out
@@ -368,6 +383,44 @@ class Manifest:
         self.wanted = [w for w in self.wanted if w.id != doc_id]
         if len(self.wanted) == before:
             raise ShelfError(f"{doc_id!r} is not in the wanted list")
+
+    def set_inbox(self, name: str) -> None:
+        """Record the inbox folder's name; it sits directly under the root."""
+        previous, self.inbox = self.inbox, name.strip().rstrip("/")
+        try:
+            self._check_layout()
+        except ShelfError:
+            self.inbox = previous
+            raise
+
+    def set_filing(self, doc_type: str, folder: str) -> None:
+        """File documents of ``doc_type`` taken from the inbox under ``folder``."""
+        previous = dict(self.filing)
+        self.filing[doc_type] = PurePosixPath(folder.strip()).as_posix()
+        try:
+            self._check_layout()
+        except ShelfError:
+            self.filing = previous
+            raise
+
+    def remove_filing(self, doc_type: str) -> None:
+        if doc_type not in self.filing:
+            raise ShelfError(f"no filing entry for {doc_type!r}")
+        del self.filing[doc_type]
+
+    def _check_layout(self) -> None:
+        name = self.inbox
+        if not name or name in (".", "..", STATE_DIR, TOC_DIR) or "/" in name or "\\" in name:
+            raise ShelfError(f"inbox must name a folder directly under the root, not {name!r}")
+        for doc_type, folder in self.filing.items():
+            if doc_type not in DOC_TYPES:
+                raise ShelfError(f"filing: unknown type {doc_type!r}; one of {', '.join(DOC_TYPES)}")
+            path = PurePosixPath(folder)
+            if path.is_absolute() or not path.parts or ".." in path.parts or path.parts[0] in (STATE_DIR, name):
+                raise ShelfError(
+                    f"filing: {doc_type} -> {folder!r} must be a folder under the root, "
+                    f"outside {name}/ and {STATE_DIR}/"
+                )
 
     def _check_unique(self) -> None:
         seen: set[str] = set()
